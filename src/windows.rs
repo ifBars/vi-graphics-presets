@@ -6,8 +6,12 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Mutex;
 
+use palmhook::companion::abi::{CompanionV1, HostV3, TickV1};
 use serde_json::{json, Value};
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN,
+};
 use windows_sys::Win32::System::Memory::{
     VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT,
     MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
@@ -262,17 +266,7 @@ fn matching_original_hash(hash: *const u8, hash_len: usize) -> bool {
         && unsafe { read::<[u8; 64]>(hash as usize) } == *ORIGINAL_HASH
 }
 
-fn install(
-    base: usize,
-    image_size: usize,
-    hash: *const u8,
-    hash_len: usize,
-    preset_path: *const u16,
-    log: &Path,
-) -> Fallible<()> {
-    if !matching_original_hash(hash, hash_len) {
-        return Err("original image hash mismatch".into());
-    }
+fn install(base: usize, image_size: usize, preset: Preset, log: &Path) -> Fallible<()> {
     let call = image_address(base, image_size, CALL_RVA, ORIGINAL_CALL.len())?;
     let parser = image_address(base, image_size, PARSER_RVA, 1)?;
     let profile = image_address(base, image_size, PROFILE_RVA, 1)?;
@@ -294,8 +288,6 @@ fn install(
     {
         return Err("mapped call identity or startup state mismatch".into());
     }
-    let path = wide_path(preset_path)?;
-    let preset = read_preset(&path)?;
     let mut state = INSTALLED.lock().map_err(|_| "installer state poisoned")?;
     if state.is_some() {
         return Err("preset already installed".into());
@@ -340,14 +332,14 @@ pub unsafe extern "system" fn gp_install_v1(
         let Ok(log) = wide_path(log_path) else {
             return 1;
         };
-        match install(
-            image_base,
-            image_size as usize,
-            original_hash,
-            hash_len,
-            preset_path,
-            &log,
-        ) {
+        let result = (|| {
+            if !matching_original_hash(original_hash, hash_len) {
+                return Err("original image hash mismatch".into());
+            }
+            let path = wide_path(preset_path)?;
+            install(image_base, image_size as usize, read_preset(&path)?, &log)
+        })();
+        match result {
             Ok(()) => 0,
             Err(error) => {
                 let _ = emit(
@@ -359,6 +351,102 @@ pub unsafe extern "system" fn gp_install_v1(
         }
     }))
     .unwrap_or(3)
+}
+
+unsafe extern "C" fn tick(_: *const TickV1) {}
+
+unsafe extern "C" fn shutdown() {}
+
+static PALMHOOK_COMPANION: CompanionV1 = CompanionV1 {
+    size: size_of::<CompanionV1>() as u32,
+    version: 3,
+    tick,
+    shutdown,
+};
+
+fn env_path(name: &str) -> Fallible<PathBuf> {
+    let path = std::env::var_os(name).map(PathBuf::from);
+    path.filter(|path| path.is_absolute())
+        .ok_or_else(|| format!("set {name} to an absolute path"))
+}
+
+fn install_from_palmhook(host: &HostV3) -> Fallible<()> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    if !host
+        .v2
+        .build_blake3
+        .iter()
+        .zip(ORIGINAL_HASH.chunks_exact(2))
+        .all(|(&byte, hex)| hex == [HEX[(byte >> 4) as usize], HEX[(byte & 0x0f) as usize]])
+    {
+        return Err("original image hash mismatch".into());
+    }
+    let log = env_path("VICTORY_GRAPHICS_PRESET_LOG")?;
+    let result = (|| {
+        let preset = read_preset(&env_path("VICTORY_GRAPHICS_PRESET")?)?;
+        if !preset.dry_run && std::env::var("VI_COMPANION_MUTATION").as_deref() != Ok("1") {
+            return Err("applying presets requires VI_COMPANION_MUTATION=1".into());
+        }
+        let mut module = ptr::null_mut();
+        // SAFETY: the address belongs to this DLL. The parser call can reach
+        // it for as long as the title lives, so pin it before patching.
+        let pinned = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                vi_companion_init_v3 as *const () as *const u16,
+                &mut module,
+            )
+        };
+        if pinned == 0 {
+            return Err(format!(
+                "could not pin companion DLL: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let base = usize::try_from(host.v2.image_base).map_err(|_| "image base out of range")?;
+        let size = usize::try_from(host.v2.image_size).map_err(|_| "image size out of range")?;
+        install(base, size, preset, &log)
+    })();
+    if let Err(reason) = &result {
+        let _ = emit(
+            &log,
+            &json!({"phase":"refused","stage":"install","reason":reason}),
+        );
+    }
+    result
+}
+
+/// Palmhook calls this after mapping the title and before starting its threads.
+///
+/// # Safety
+/// The caller must follow the Palmhook companion ABI and keep the title
+/// quiescent through initialization.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vi_companion_init_v3(host: *const HostV3) -> *const CompanionV1 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if host.is_null()
+            || unsafe { ptr::read_unaligned(host.cast::<u32>()) } < size_of::<HostV3>() as u32
+        {
+            return ptr::null();
+        }
+        // SAFETY: the ABI guarantees an aligned host record of the stated size.
+        let host = unsafe { &*host };
+        if host.v2.version != 3 {
+            return ptr::null();
+        }
+        let preset_requested =
+            std::env::var_os("VICTORY_GRAPHICS_PRESET").is_some_and(|path| !path.is_empty());
+        if preset_requested {
+            if let Err(reason) = install_from_palmhook(host) {
+                let message = format!("vi-graphics-presets: {reason}");
+                // SAFETY: the ABI supplies a live callback for the duration of init.
+                unsafe { (host.v2.log)(0, message.as_ptr(), message.len()) };
+                return ptr::null();
+            }
+        }
+        &PALMHOOK_COMPANION
+    }))
+    .unwrap_or(ptr::null())
 }
 
 fn parser_path(path: *const u8) -> String {

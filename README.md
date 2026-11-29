@@ -1,14 +1,16 @@
 # VI Graphics Presets
 
-An experimental graphics-preset plugin for native VIctory-family runtimes.
+An experimental [Palmhook](https://ifbars.github.io/palmhook/) mod for VIctory and compatible runtimes. It adjusts selected graphics settings for offline single-player play.
 
 It changes selected title settings after the game loads its visual configuration and before the game publishes that table. Presets use the active Series S or Series X row when one exists, then fall back to the shared row.
 
 ## Current status
 
-The first supported build is the Xbox 1.0.2.1 executable, identified by its original BLAKE3 hash. The included adapter has been tested with ScarlettPort 0.4.3 on Windows 10, an RTX 3060 Ti 8 GB, and NVIDIA driver 621.40.
+The plugin checks the original title executable hash and the graphics parser call site before enabling a preset. The original prototype was tested through the legacy ScarlettPort 0.4.3 adapter on Windows 10, an RTX 3060 Ti 8 GB, and NVIDIA driver 621.40.
 
-Verified so far:
+The Palmhook companion has passed bounded startup checks on ScarlettPort 0.5.7. Inspect mode planned both tree-distance changes. Applying the smoke preset on the published Palmhook v0.1.0 runtime changed the tree SLOD scale from `1.0` to `0.75` and verified the value by readback. Story performance on this integration still needs a comparison run.
+
+Earlier results from the legacy adapter:
 
 - Ten CPU tests pass, including the authored Win64 call-relay test and the complete eight-setting experimental plan.
 - A bounded title dry run found the real visual table and planned changes without writing them.
@@ -64,26 +66,27 @@ cargo test --locked --lib
 cargo build --release --locked
 ```
 
-The plugin is `target\release\vi_graphics_presets.dll`. A runtime needs the small loader adapter; this is not a drop-in DLL for every fork. The ScarlettPort adapter patch is in [`adapters/scarlettport`](adapters/scarlettport).
+Install [Palmhook](https://ifbars.github.io/palmhook/docs/index.html) for your runtime. Copy `target\release\vi_graphics_presets.dll` into the Palmhook-enabled runtime's `mods` folder. The mod uses companion ABI v3 and can run without the Palmhook menu or Lua companion.
 
-With that adapter built, set absolute paths before your usual runtime command:
+Set the preset and log paths in PowerShell, then launch your Palmhook-enabled runtime from that session.
 
 ```powershell
-$env:VICTORY_GRAPHICS_PRESET_DLL = 'D:\Mods\VI-Graphics-Presets\vi_graphics_presets.dll'
 $env:VICTORY_GRAPHICS_PRESET = 'D:\Mods\VI-Graphics-Presets\presets\inspect-tree-distance.json'
 $env:VICTORY_GRAPHICS_PRESET_LOG = 'D:\Logs\preset-inspect.jsonl'
-# Start your runtime with its recommended game, cache and profile settings.
+& '.\Play with Palmhook.cmd'
 ```
 
-Create the log's parent directory first. Start with the inspect preset. `planned` records contain the selected row, original value and proposed value. An applying preset emits `applied` only after value readback succeeds. `refused` means the preset was not accepted; do not count that run as a preset comparison.
+Create the log's parent directory first. Start with an inspect preset. `planned` records contain the selected row, original value and proposed value. To apply a preset, select a file with `"dry_run": false` and set `$env:VI_COMPANION_MUTATION = '1'` before launch. An applying preset emits `applied` after value readback succeeds. Check the runtime console and log if the companion declines.
 
-Clear all three variables for an ordinary run. Changes exist only in the running title's memory. Each new title launch reads its original configuration again.
+If your runtime needs launch arguments, pass them through the Palmhook launcher or use your normal launcher from that PowerShell session.
 
-## Fork integration
+Clear `VICTORY_GRAPHICS_PRESET` to leave the companion idle. Changes exist only in the running title's memory. Restart the runtime after changing presets.
 
-The plugin has a versioned Windows ABI, [`include/vi_graphics_presets.h`](include/vi_graphics_presets.h). The loader provides the mapped image base, size, original executable hash, preset path and log path before title execution. It retains the DLL for the process lifetime. The plugin checks the build and exact call site, invokes the original parser once, and keeps its return value.
+## Runtime integration
 
-The DLL and preset files are separate from the runtime adapter. Other native forks can add an adapter without copying this preset planner into their renderer. Each integration still needs its own test; support is currently verified only for the ScarlettPort adapter above.
+Palmhook loads the mod before title execution through [companion ABI v3](https://ifbars.github.io/palmhook/docs/companion-abi.html). The plugin uses that startup callback to validate and install the parser hook. It invokes the original parser once, preserves its return value, and applies the preset before the title publishes the visual table. There is no per-frame preset work.
+
+For older ScarlettPort builds, the [legacy adapter](adapters/scarlettport) still uses [`gp_install_v1`](include/vi_graphics_presets.h). Use one loading path per launch. New runtime integrations can follow the [Palmhook integration guide](https://ifbars.github.io/palmhook/docs/install-other-forks.html).
 
 ## Comparing a preset
 
