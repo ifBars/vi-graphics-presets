@@ -6,18 +6,9 @@ It changes selected title settings after the game loads its visual configuration
 
 ## Current status
 
-The plugin checks the original title executable hash and the graphics parser call site before enabling a preset. The original prototype was tested through the legacy ScarlettPort 0.4.3 adapter on Windows 10, an RTX 3060 Ti 8 GB, and NVIDIA driver 621.40.
+The plugin checks the original title executable hash and the graphics parser call site before enabling a preset.
 
 The Palmhook companion has passed bounded startup checks on ScarlettPort 0.5.7. Inspect mode planned both tree-distance changes. Applying the smoke preset on the published Palmhook v0.1.0 runtime changed the tree SLOD scale from `1.0` to `0.75` and verified the value by readback. Story performance on this integration still needs a comparison run.
-
-Earlier results from the legacy adapter:
-
-- Ten CPU tests pass, including the authored Win64 call-relay test and the complete eight-setting experimental plan.
-- A bounded title dry run found the real visual table and planned changes without writing them.
-- The applying run changed `imposter.trees.SLODDistanceScale` from 1.0 to 0.75. A separate read-only process check confirmed 0.75 in the title's consuming global; the unmodified imposter-distance global remained 1.0.
-- The expanded inspect preset left all eight consumer globals at their original values. The aggressive preset then changed all eight to the values below, confirmed by independent read-only checks of those globals. Its Story rendering and FPS comparison are pending.
-
-The opening Story world renders. The first test had dark surfaces and missing objects, with about 3 FPS reported (1–7 FPS), and stopped at its physical-memory guard. A later run with a smaller runtime render-target reserve completed its time limit; the tester saw substantially fewer dark surfaces and missing objects as the sequence progressed. That run also had a warmer pipeline cache, so neither the rendering change nor a small measured FPS difference can be attributed to the preset alone. Both configurations are preserved locally. Other forks, other game builds, Windows 11, and AMD hardware remain untested. This is not a full Low graphics preset.
 
 ## Presets
 
@@ -86,7 +77,7 @@ Clear `VICTORY_GRAPHICS_PRESET` to leave the companion idle. Changes exist only 
 
 Palmhook loads the mod before title execution through [companion ABI v3](https://ifbars.github.io/palmhook/docs/companion-abi.html). The plugin uses that startup callback to validate and install the parser hook. It invokes the original parser once, preserves its return value, and applies the preset before the title publishes the visual table. There is no per-frame preset work.
 
-For older ScarlettPort builds, the [legacy adapter](adapters/scarlettport) still uses [`gp_install_v1`](include/vi_graphics_presets.h). Use one loading path per launch. New runtime integrations can follow the [Palmhook integration guide](https://ifbars.github.io/palmhook/docs/install-other-forks.html).
+New runtime integrations can follow the [Palmhook integration guide](https://ifbars.github.io/palmhook/docs/install-other-forks.html).
 
 ## Comparing a preset
 
@@ -94,6 +85,6 @@ Keep the runtime, driver, console profile, save, output size and prepared-cache 
 
 ## License and credits
 
-GPL-3.0-or-later. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md). This repository contains plugin source, adapter source, authored presets and compatibility metadata. Users supply their own game files and runtime.
+GPL-3.0-or-later. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md). This repository contains the Palmhook companion source, authored presets and compatibility metadata. Users supply their own game files and runtime.
 
 AI assistance: Codex / GPT-6-family agents helped inspect the local build, implement the prototype, and run the recorded checks. The repository owner is responsible for the changes.

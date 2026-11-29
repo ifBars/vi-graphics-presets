@@ -21,8 +21,10 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::{parse_preset, plan, Platform, Preset, RawRow};
 
-const ORIGINAL_HASH: &[u8; 64] =
-    b"b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+const ORIGINAL_HASH: [u8; 32] = [
+    0xb9, 0x9f, 0x87, 0x6b, 0x74, 0xd4, 0xa7, 0x7f, 0x03, 0xaf, 0x5f, 0x87, 0x82, 0x23, 0xb2, 0x7b,
+    0xd6, 0x47, 0xb5, 0xc3, 0x5a, 0x79, 0xd5, 0xde, 0xcd, 0x9f, 0x71, 0x65, 0x04, 0x23, 0x9e, 0x93,
+];
 const CALL_RVA: usize = 0x0577_c8a3;
 const PARSER_RVA: usize = 0x015e_0750;
 const PROFILE_RVA: usize = 0x0501_acf0;
@@ -31,7 +33,6 @@ const LOADED_RVA: usize = 0x09aa_53b8;
 const ORIGINAL_CALL: [u8; 5] = [0xe8, 0xa8, 0x3e, 0xe6, 0xfb];
 const ROW: usize = 8;
 const MAX_JSON: u64 = 64 * 1024;
-const MAX_PATH_UNITS: usize = 32768;
 
 type Parser = unsafe extern "system" fn(*const u8) -> u8;
 type ProfileGetter = unsafe extern "system" fn() -> *const u8;
@@ -131,30 +132,6 @@ fn write_bits(address: usize, bits: u32) {
 
 fn read_bits(address: usize) -> u32 {
     unsafe { ptr::read_volatile(address as *const u32) }
-}
-
-fn wide_path(pointer: *const u16) -> Fallible<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    let address = pointer as usize;
-    let mut units = Vec::new();
-    for index in 0..MAX_PATH_UNITS {
-        let at = address
-            .checked_add(index * 2)
-            .ok_or("path pointer overflow")?;
-        if !accessible(at, 2, Access::Read) {
-            return Err("unreadable UTF-16 path".into());
-        }
-        let unit = unsafe { read::<u16>(at) };
-        if unit == 0 {
-            let path = PathBuf::from(std::ffi::OsString::from_wide(&units));
-            if !path.is_absolute() {
-                return Err("path must be absolute".into());
-            }
-            return Ok(path);
-        }
-        units.push(unit);
-    }
-    Err("unterminated UTF-16 path".into())
 }
 
 fn emit(path: &Path, event: &Value) -> Fallible<()> {
@@ -260,12 +237,6 @@ fn replace_call(call: usize, original: [u8; 5], delta: i32) -> Fallible<()> {
     Err("could not publish CALL patch; original bytes restored".into())
 }
 
-fn matching_original_hash(hash: *const u8, hash_len: usize) -> bool {
-    hash_len == ORIGINAL_HASH.len()
-        && accessible(hash as usize, hash_len, Access::Read)
-        && unsafe { read::<[u8; 64]>(hash as usize) } == *ORIGINAL_HASH
-}
-
 fn install(base: usize, image_size: usize, preset: Preset, log: &Path) -> Fallible<()> {
     let call = image_address(base, image_size, CALL_RVA, ORIGINAL_CALL.len())?;
     let parser = image_address(base, image_size, PARSER_RVA, 1)?;
@@ -317,42 +288,6 @@ fn install(base: usize, image_size: usize, preset: Preset, log: &Path) -> Fallib
     Ok(())
 }
 
-/// Called by the adapter before the guest begins execution. The adapter
-/// provides the original-file digest and pins this DLL for the process lifetime.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn gp_install_v1(
-    image_base: usize,
-    image_size: u32,
-    original_hash: *const u8,
-    hash_len: usize,
-    preset_path: *const u16,
-    log_path: *const u16,
-) -> u32 {
-    catch_unwind(AssertUnwindSafe(|| {
-        let Ok(log) = wide_path(log_path) else {
-            return 1;
-        };
-        let result = (|| {
-            if !matching_original_hash(original_hash, hash_len) {
-                return Err("original image hash mismatch".into());
-            }
-            let path = wide_path(preset_path)?;
-            install(image_base, image_size as usize, read_preset(&path)?, &log)
-        })();
-        match result {
-            Ok(()) => 0,
-            Err(error) => {
-                let _ = emit(
-                    &log,
-                    &json!({"phase":"refused","stage":"install","reason":error}),
-                );
-                2
-            }
-        }
-    }))
-    .unwrap_or(3)
-}
-
 unsafe extern "C" fn tick(_: *const TickV1) {}
 
 unsafe extern "C" fn shutdown() {}
@@ -371,14 +306,7 @@ fn env_path(name: &str) -> Fallible<PathBuf> {
 }
 
 fn install_from_palmhook(host: &HostV3) -> Fallible<()> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    if !host
-        .v2
-        .build_blake3
-        .iter()
-        .zip(ORIGINAL_HASH.chunks_exact(2))
-        .all(|(&byte, hex)| hex == [HEX[(byte >> 4) as usize], HEX[(byte & 0x0f) as usize]])
-    {
+    if host.v2.build_blake3 != ORIGINAL_HASH {
         return Err("original image hash mismatch".into());
     }
     let log = env_path("VICTORY_GRAPHICS_PRESET_LOG")?;
@@ -468,7 +396,7 @@ fn parser_path(path: *const u8) -> String {
 }
 
 unsafe extern "system" fn wrapped_parser(path: *const u8) -> u8 {
-    // The adapter and call-site check establish a live installation before
+    // Palmhook initialization and the call-site check establish the installation before
     // title execution. Recover the lock to ensure the original call always runs.
     let state = INSTALLED.lock().unwrap_or_else(|error| error.into_inner());
     let Some(state) = state.as_ref() else {
@@ -619,27 +547,6 @@ mod tests {
         fn drop(&mut self) {
             unsafe { VirtualFree(self.0 as *mut c_void, 0, MEM_RELEASE) };
         }
-    }
-
-    #[test]
-    fn original_hash_matches_adapter_ascii_abi() {
-        let adapter_hash = String::from_utf8(ORIGINAL_HASH.to_vec()).unwrap();
-        assert!(matching_original_hash(
-            adapter_hash.as_ptr(),
-            adapter_hash.len()
-        ));
-        let mut binary = [0; 32];
-        for (index, byte) in binary.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&adapter_hash[index * 2..index * 2 + 2], 16).unwrap();
-        }
-        assert!(!matching_original_hash(binary.as_ptr(), binary.len()));
-        let mut wrong_hash = adapter_hash.into_bytes();
-        wrong_hash[0] = b'c';
-        assert!(!matching_original_hash(
-            wrong_hash.as_ptr(),
-            wrong_hash.len()
-        ));
-        assert!(!matching_original_hash(ptr::null(), 64));
     }
 
     #[test]
